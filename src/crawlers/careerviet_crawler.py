@@ -1,9 +1,8 @@
 import argparse
-import json
 import re
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -14,6 +13,15 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 from src.storage.minio_client import MinIOStorageClient
+from src.utils.job_posting import (
+    VIETNAM_TZ,
+    clean_text,
+    job_posting_schema,
+    names,
+    request_html,
+    salary_text,
+    vietnamese_date,
+)
 
 
 DEFAULT_LISTING_URL = "https://careerviet.vn/viec-lam/tat-ca-viec-lam-trang-1-vi.html"
@@ -27,26 +35,6 @@ PAGE_NUMBER = re.compile(r"-trang-(\d+)(?=-[a-z]{2}\.html$)", re.IGNORECASE)
 LISTING_PAGE_COUNT = re.compile(
     rb'\\?"metadata\\?"\s*:\s*\{[^{}]*?\\?"pageCount\\?"\s*:\s*([0-9]+)\s*[,}]'
 )
-VIETNAM_TZ = timezone(timedelta(hours=7))
-
-
-def clean_text(value):
-    if isinstance(value, str):
-        return " ".join(value.split()) or None
-    return None
-
-
-def vietnamese_date(value):
-    if not isinstance(value, str):
-        return None
-    try:
-        if re.match(r"^\d{4}-\d{2}-\d{2}(?:$|[T ])", value):
-            return date.fromisoformat(value[:10]).isoformat()
-        if re.fullmatch(r"\d{2}[/-]\d{2}[/-]\d{4}", value):
-            return datetime.strptime(value.replace("-", "/"), "%d/%m/%Y").date().isoformat()
-    except ValueError:
-        return None
-    return None
 
 
 def detail_url(url):
@@ -55,26 +43,6 @@ def detail_url(url):
     if parts.scheme != "https" or parts.hostname not in HOSTS or not match:
         return None
     return match[1].upper(), f"https://careerviet.vn{parts.path.rstrip('/')}"
-
-
-def job_posting_schema(soup):
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            parsed = json.loads(script.string or script.get_text())
-        except (TypeError, ValueError):
-            continue
-        pending = parsed if isinstance(parsed, list) else [parsed]
-        for node in pending:
-            if not isinstance(node, dict):
-                continue
-            node_type = node.get("@type")
-            if node_type == "JobPosting" or (
-                isinstance(node_type, list) and "JobPosting" in node_type
-            ):
-                return node
-            if isinstance(node.get("@graph"), list):
-                pending.extend(node["@graph"])
-    return {}
 
 
 def labelled_values(soup):
@@ -87,18 +55,6 @@ def labelled_values(soup):
             if value:
                 values.setdefault(key.rstrip(":").lower(), value)
     return values
-
-
-def names(value):
-    items = value if isinstance(value, list) else [value]
-    result = []
-    for item in items:
-        if isinstance(item, dict):
-            item = item.get("name")
-        text = clean_text(item)
-        if text:
-            result.extend(part.strip() for part in re.split(r"[,;]", text) if part.strip())
-    return list(dict.fromkeys(result)) or None
 
 
 def job_locations(schema, soup, fields):
@@ -117,22 +73,6 @@ def job_locations(schema, soup, fields):
             if (text := clean_text(tag.get_text(" ")))
         ]
     return list(dict.fromkeys(cities)) or names(fields.get("địa điểm"))
-
-
-def salary_text(value):
-    if isinstance(value, str):
-        return clean_text(value)
-    if not isinstance(value, dict) or not isinstance(value.get("value"), dict):
-        return None
-    bounds = value["value"]
-    amounts = [bounds[key] for key in ("minValue", "maxValue") if bounds.get(key) is not None]
-    if not amounts and bounds.get("value") is not None:
-        amounts = [bounds["value"]]
-    if not amounts:
-        return None
-    amount = " - ".join(map(str, amounts))
-    parts = (amount, value.get("currency"), bounds.get("unitText"))
-    return " ".join(str(part) for part in parts if part)
 
 
 def parse_job(html, url, crawled_at):
@@ -190,22 +130,7 @@ def parse_job(html, url, crawled_at):
 
 
 def fetch_html(session, url):
-    parts = urlsplit(url)
-    if parts.scheme != "https" or parts.hostname not in HOSTS:
-        raise ValueError(f"Only HTTPS CareerViet URLs are supported: {url}")
-    for retry_delay in (2, 4, None):
-        try:
-            response = session.get(url, timeout=(5, 20))
-            break
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if retry_delay is None:
-                raise
-            print(f"{type(error).__name__} for {url}. Retrying in {retry_delay}s...", flush=True)
-            time.sleep(retry_delay)
-    response.raise_for_status()
-    if urlsplit(response.url).hostname not in HOSTS:
-        raise ValueError("CareerViet redirected the request outside its website")
-    return response.content
+    return request_html(session, url, HOSTS, "CareerViet")
 
 
 def next_listing_url(soup, current_url, next_number):
